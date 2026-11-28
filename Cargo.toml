@@ -2,22 +2,36 @@
 name = "pekv"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/shavac/pekv"
+documentation = "https://docs.rs/pekv"
 description = "Protocol-agnostic hierarchical KV storage, ACL permission engine, lease lifecycle, and revision-based watch bus"
+keywords = ["kv", "embedded", "acl", "watch", "redb"]
+categories = ["database-implementations", "data-structures", "concurrency", "asynchronous"]
+exclude = [".github/", "Cargo.lock"]
 
 [features]
 default = ["redb"]
 redb = ["dep:redb"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
+
 [dependencies]
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
-log = "0.4.35"
-parking_lot = "0.12.5"
-redb = { version = "2.6.4", optional = true }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
-tokio-util = "0.7.20"
+log = "0.4"
+parking_lot = "0.12"
+redb = { version = "2", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

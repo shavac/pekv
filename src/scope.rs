@@ -209,6 +209,49 @@ impl NameScope {
                 .collect(),
         }
     }
+
+    /// Extend this scope with a single validated child segment.
+    pub fn child(&self, segment: &str) -> Result<Self, PekvError> {
+        let mut joined = String::with_capacity(self.raw.len() + 1 + segment.len());
+        joined.push_str(&self.raw);
+        joined.push(':');
+        joined.push_str(segment);
+        if joined.len() > MAX_SCOPE_BYTES {
+            return Err(PekvError::InvalidScope {
+                raw: joined,
+                reason: format!("scope exceeds max length of {} bytes", MAX_SCOPE_BYTES),
+            });
+        }
+        validate_common_segment(segment, &joined, false)?;
+        let mut segments = self.segments.clone();
+        segments.push(segment.to_string());
+        Ok(Self {
+            raw: joined,
+            segments,
+        })
+    }
+
+    /// Percent-encode `raw` with [`encode_segment`] and append it as a child segment.
+    pub fn child_encoded(&self, raw: &str) -> Result<Self, PekvError> {
+        let encoded = encode_segment(raw);
+        self.child(&encoded)
+    }
+
+    /// Convert this concrete scope into a subtree wildcard [`ScopePattern`] (`<scope>:**`).
+    #[must_use]
+    pub fn to_subtree_pattern(&self) -> ScopePattern {
+        let mut segments: Vec<PatternSegment> = self
+            .segments
+            .iter()
+            .cloned()
+            .map(PatternSegment::Exact)
+            .collect();
+        segments.push(PatternSegment::MultiWildcard);
+        ScopePattern {
+            raw: format!("{}:{}", self.raw, "**"),
+            segments,
+        }
+    }
 }
 
 impl AsRef<str> for NameScope {
@@ -609,7 +652,20 @@ mod tests {
         assert!(NameScope::parse("ns:*:key").is_err());
 
         // Lossless encoding of tricky user keys
-        for raw_key in ["uid:123", "..", ".", "a/b", "hello world", "100%*foo"] {
+        assert_eq!(encode_segment("v1.0"), "v1.0");
+        assert_eq!(encode_segment("user.name"), "user.name");
+        assert_eq!(encode_segment("."), "%2E");
+        assert_eq!(encode_segment(".."), "%2E%2E");
+        for raw_key in [
+            "uid:123",
+            "..",
+            ".",
+            "a/b",
+            "hello world",
+            "100%*foo",
+            "v1.0",
+            "user.name",
+        ] {
             let enc = encode_segment(raw_key);
             let scope = NameScope::from_segments(["ns", "game24", "db", "scores", &enc]).unwrap();
             assert_eq!(
@@ -617,6 +673,18 @@ mod tests {
                 Some(raw_key)
             );
         }
+
+        // Ergonomic child and subtree builders
+        let root = NameScope::parse("ns:game24:db").unwrap();
+        let scores = root.child("scores").unwrap();
+        let entry = scores.child_encoded("user:42").unwrap();
+        assert_eq!(entry.as_str(), "ns:game24:db:scores:user%3A42");
+        assert!(root.child("bad/seg").is_err());
+        let subtree = scores.to_subtree_pattern();
+        assert_eq!(subtree.as_str(), "ns:game24:db:scores:**");
+        assert!(subtree.matches(&scores));
+        assert!(subtree.matches(&entry));
+        assert!(!subtree.matches(&NameScope::parse("ns:game24:db:other:x").unwrap()));
     }
 
     #[test]

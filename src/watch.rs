@@ -1,12 +1,13 @@
 use crate::acl::{AclEngine, CallerId, ScopeAction};
 use crate::error::PekvError;
 use crate::lease::LeaseId;
-use crate::scope::{NameScope, ScopePattern};
+use crate::scope::{NameScope, ScopePattern, ScopeTrie};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
-use std::sync::Arc;
-use tokio::sync::broadcast;
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use tokio::sync::{Notify, mpsc};
 
 /// Default bounded capacity of the [`WatchHub`] historical event ring buffer.
 pub const DEFAULT_WATCH_HISTORY_CAPACITY: usize = 4096;
@@ -14,6 +15,7 @@ pub const DEFAULT_WATCH_HISTORY_CAPACITY: usize = 4096;
 /// Kind of mutation or pub/sub notification emitted on [`WatchHub`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum WatchEventKind {
     /// Key was created or updated.
     Put,
@@ -25,6 +27,7 @@ pub enum WatchEventKind {
 
 /// Revision-stamped reactive event emitted on key mutations, lease expiration, or topic publishes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct WatchEvent {
     /// Global monotonic revision assigned to this event.
     pub revision: u64,
@@ -49,17 +52,82 @@ pub struct WatchEvent {
     pub timestamp_ms: i64,
 }
 
+impl WatchEvent {
+    /// Construct a new [`WatchEvent`] with `mod_revision` defaulting to `revision`.
+    #[must_use]
+    pub fn new(
+        revision: u64,
+        kind: WatchEventKind,
+        scope: NameScope,
+        caller: CallerId,
+        timestamp_ms: i64,
+    ) -> Self {
+        Self {
+            revision,
+            kind,
+            scope,
+            value: None,
+            prev_value: None,
+            mod_revision: revision,
+            lease: None,
+            caller,
+            timestamp_ms,
+        }
+    }
+
+    /// Set the current value or published payload on this event.
+    #[must_use]
+    pub fn with_value(mut self, value: Option<serde_json::Value>) -> Self {
+        self.value = value;
+        self
+    }
+
+    /// Set the previous value prior to mutation on this event.
+    #[must_use]
+    pub fn with_prev_value(mut self, prev_value: Option<serde_json::Value>) -> Self {
+        self.prev_value = prev_value;
+        self
+    }
+
+    /// Override `mod_revision` if different from `revision`.
+    #[must_use]
+    pub fn with_mod_revision(mut self, mod_revision: u64) -> Self {
+        self.mod_revision = mod_revision;
+        self
+    }
+
+    /// Attach an ephemeral [`LeaseId`] to this event.
+    #[must_use]
+    pub fn with_lease(mut self, lease: Option<LeaseId>) -> Self {
+        self.lease = lease;
+        self
+    }
+}
+
 struct WatchHistory {
     ring: VecDeque<WatchEvent>,
     capacity: usize,
     compacted_before_rev: u64,
 }
 
+struct SubscriberSlot {
+    id: u64,
+    tx: mpsc::Sender<WatchEvent>,
+    lagged: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+
+struct WatchRouter {
+    next_id: u64,
+    trie: ScopeTrie<Arc<SubscriberSlot>>,
+}
+
 /// Revision-indexed reactive Pub/Sub hub combining a bounded RingBuffer for reconnect replay
-/// with a `tokio::sync::broadcast` live stream.
+/// and lag recovery with [`ScopeTrie`]-indexed per-subscriber channels.
 pub struct WatchHub {
-    history: RwLock<WatchHistory>,
-    tx: broadcast::Sender<WatchEvent>,
+    history: Arc<RwLock<WatchHistory>>,
+    router: Arc<RwLock<WatchRouter>>,
+    channel_capacity: usize,
 }
 
 impl std::fmt::Debug for WatchHub {
@@ -69,6 +137,7 @@ impl std::fmt::Debug for WatchHub {
             .field("buffered_events", &guard.ring.len())
             .field("capacity", &guard.capacity)
             .field("compacted_before_rev", &guard.compacted_before_rev)
+            .field("channel_capacity", &self.channel_capacity)
             .finish()
     }
 }
@@ -80,23 +149,27 @@ impl Default for WatchHub {
 }
 
 impl WatchHub {
-    /// Construct a [`WatchHub`] with bounded `history_capacity` and live `broadcast_capacity`.
+    /// Construct a [`WatchHub`] with bounded `history_capacity` and per-subscriber `channel_capacity`.
     #[must_use]
-    pub fn new(history_capacity: usize, broadcast_capacity: usize) -> Self {
-        let (tx, _) = broadcast::channel(broadcast_capacity.max(16));
+    pub fn new(history_capacity: usize, channel_capacity: usize) -> Self {
         Self {
-            history: RwLock::new(WatchHistory {
+            history: Arc::new(RwLock::new(WatchHistory {
                 ring: VecDeque::with_capacity(history_capacity.max(1)),
                 capacity: history_capacity.max(1),
                 compacted_before_rev: 0,
-            }),
-            tx,
+            })),
+            router: Arc::new(RwLock::new(WatchRouter {
+                next_id: 1,
+                trie: ScopeTrie::new(),
+            })),
+            channel_capacity: channel_capacity.max(1),
         }
     }
 
-    /// Record `event` in the bounded RingBuffer and broadcast it to live subscribers atomically
-    /// with respect to subscription establishment.
+    /// Record `event` in the bounded RingBuffer and route it via [`ScopeTrie`] to matching subscribers
+    /// atomically with respect to subscription establishment.
     pub fn emit(&self, event: WatchEvent) {
+        // Lock ordering: ALWAYS acquire `history` before `router`.
         let mut guard = self.history.write();
         if guard.ring.len() == guard.capacity
             && let Some(evicted) = guard.ring.pop_front()
@@ -104,7 +177,35 @@ impl WatchHub {
             guard.compacted_before_rev = guard.compacted_before_rev.max(evicted.revision + 1);
         }
         guard.ring.push_back(event.clone());
-        let _ = self.tx.send(event);
+
+        let closed_ids = {
+            let router = self.router.read();
+            let matched = router.trie.find_matches(&event.scope);
+            let mut closed_ids = Vec::new();
+            for slot in matched {
+                if slot.lagged.load(Ordering::Acquire) {
+                    slot.wake.notify_one();
+                    continue;
+                }
+                match slot.tx.try_send(event.clone()) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        slot.lagged.store(true, Ordering::Release);
+                        slot.wake.notify_one();
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        closed_ids.push(slot.id);
+                    }
+                }
+            }
+            closed_ids
+        };
+
+        if !closed_ids.is_empty() {
+            let mut router = self.router.write();
+            let dead: HashSet<u64> = closed_ids.into_iter().collect();
+            router.trie.retain(|slot| !dead.contains(&slot.id));
+        }
     }
 
     /// Return the earliest revision still guaranteed not to have been evicted from the ring buffer.
@@ -124,8 +225,9 @@ impl WatchHub {
     ) -> Result<WatchSubscription, PekvError> {
         acl.check_pattern_access(&caller, &pattern, ScopeAction::Watch)?;
 
+        // Lock ordering: hold `history.read()` while registering into `router.write()` so no event
+        // can fall in the gap between history replay and live trie registration.
         let guard = self.history.read();
-        let rx = self.tx.subscribe();
 
         let mut backlog = VecDeque::new();
         let last_seen_revision = match start_revision {
@@ -154,103 +256,218 @@ impl WatchHub {
             None => guard.ring.back().map_or(0, |ev| ev.revision),
         };
 
+        let (tx, rx) = mpsc::channel(self.channel_capacity);
+        let lagged = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+
+        let sub_id = {
+            let mut router = self.router.write();
+            let id = router.next_id;
+            router.next_id += 1;
+            let slot = Arc::new(SubscriberSlot {
+                id,
+                tx,
+                lagged: Arc::clone(&lagged),
+                wake: Arc::clone(&wake),
+            });
+            router.trie.insert(&pattern, slot);
+            id
+        };
+
         Ok(WatchSubscription {
+            sub_id,
             acl,
             caller,
             pattern,
+            history: Arc::clone(&self.history),
+            router: Arc::downgrade(&self.router),
             backlog,
             last_seen_revision,
             rx,
+            lagged,
+            wake,
+            closed: false,
         })
     }
 }
 
-/// Active subscription stream yielding replayed backlog events followed by live updates.
+/// Active subscription stream yielding replayed backlog events followed by live updates,
+/// with automatic ring-buffer lag recovery and explicit [`PekvError::RevisionCompacted`] signaling
+/// if a slow consumer falls behind eviction.
 pub struct WatchSubscription {
+    sub_id: u64,
     acl: Arc<AclEngine>,
     caller: CallerId,
     pattern: ScopePattern,
+    history: Arc<RwLock<WatchHistory>>,
+    router: Weak<RwLock<WatchRouter>>,
     backlog: VecDeque<WatchEvent>,
     last_seen_revision: u64,
-    rx: broadcast::Receiver<WatchEvent>,
+    rx: mpsc::Receiver<WatchEvent>,
+    lagged: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+    closed: bool,
+}
+
+impl Drop for WatchSubscription {
+    fn drop(&mut self) {
+        if let Some(router) = self.router.upgrade() {
+            let mut guard = router.write();
+            guard.trie.retain(|slot| slot.id != self.sub_id);
+        }
+    }
 }
 
 impl std::fmt::Debug for WatchSubscription {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WatchSubscription")
+            .field("sub_id", &self.sub_id)
             .field("caller", &self.caller)
             .field("pattern", &self.pattern)
             .field("backlog_len", &self.backlog.len())
             .field("last_seen_revision", &self.last_seen_revision)
+            .field("closed", &self.closed)
             .finish()
     }
 }
 
 impl WatchSubscription {
-    /// Receive the next authorized event matching the subscribed [`ScopePattern`],
-    /// returning `None` when the underlying hub is dropped.
-    pub async fn next(&mut self) -> Option<WatchEvent> {
-        if let Some(ev) = self.backlog.pop_front() {
-            return Some(ev);
+    fn accept_live_event(&mut self, ev: WatchEvent) -> Option<WatchEvent> {
+        if ev.revision <= self.last_seen_revision {
+            return None;
         }
+        self.last_seen_revision = ev.revision;
+        if !self.pattern.matches(&ev.scope) {
+            return None;
+        }
+        if self
+            .acl
+            .check_access(&self.caller, &ev.scope, ScopeAction::Watch)
+            .is_err()
+        {
+            return None;
+        }
+        Some(ev)
+    }
 
+    fn recover_from_lag(&mut self) -> Result<(), PekvError> {
+        let guard = self.history.read();
+        let resume_from = self.last_seen_revision + 1;
+        if resume_from < guard.compacted_before_rev {
+            self.closed = true;
+            return Err(PekvError::RevisionCompacted {
+                requested: resume_from,
+                earliest_available: guard.compacted_before_rev,
+            });
+        }
+        // Clear lag flag and drain partially stale channel items while holding `history.read()`,
+        // so subsequent `emit()` writes with `revision > ring.back` enqueue sequentially.
+        self.lagged.store(false, Ordering::Release);
+        while self.rx.try_recv().is_ok() {}
+
+        for ev in &guard.ring {
+            if ev.revision >= resume_from
+                && self.pattern.matches(&ev.scope)
+                && self
+                    .acl
+                    .check_access(&self.caller, &ev.scope, ScopeAction::Watch)
+                    .is_ok()
+            {
+                self.backlog.push_back(ev.clone());
+            }
+        }
+        if let Some(last) = guard.ring.back() {
+            self.last_seen_revision = self.last_seen_revision.max(last.revision);
+        }
+        Ok(())
+    }
+
+    /// Receive the next authorized event matching the subscribed [`ScopePattern`],
+    /// recovering from slow-consumer channel overflow via the ring buffer when possible,
+    /// returning `Some(Err(PekvError::RevisionCompacted { .. }))` if missed events were evicted,
+    /// and `None` once the hub shuts down or after an unrecoverable compaction error.
+    pub async fn next(&mut self) -> Option<Result<WatchEvent, PekvError>> {
+        let wake = Arc::clone(&self.wake);
         loop {
-            match self.rx.recv().await {
-                Ok(ev) => {
-                    if ev.revision <= self.last_seen_revision {
-                        continue;
-                    }
-                    self.last_seen_revision = ev.revision;
-                    if !self.pattern.matches(&ev.scope) {
-                        continue;
-                    }
-                    if self
-                        .acl
-                        .check_access(&self.caller, &ev.scope, ScopeAction::Watch)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    return Some(ev);
+            if let Some(ev) = self.backlog.pop_front() {
+                return Some(Ok(ev));
+            }
+            if self.closed {
+                return None;
+            }
+
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.lagged.load(Ordering::Acquire) {
+                if let Err(err) = self.recover_from_lag() {
+                    return Some(Err(err));
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    log::warn!(
-                        "pekv WatchSubscription for '{}' lagged by {} event(s)",
-                        self.caller,
-                        skipped
-                    );
+                continue;
+            }
+
+            tokio::select! {
+                () = &mut notified => continue,
+                maybe_ev = self.rx.recv() => match maybe_ev {
+                    Some(ev) => {
+                        if let Some(accepted) = self.accept_live_event(ev) {
+                            return Some(Ok(accepted));
+                        }
+                    }
+                    None => {
+                        if self.lagged.load(Ordering::Acquire)
+                            && let Err(err) = self.recover_from_lag()
+                        {
+                            return Some(Err(err));
+                        }
+                        self.closed = true;
+                        if let Some(ev) = self.backlog.pop_front() {
+                            return Some(Ok(ev));
+                        }
+                        return None;
+                    }
                 }
-                Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     }
 
-    /// Try to retrieve the next already-buffered event without awaiting.
-    pub fn try_next(&mut self) -> Option<WatchEvent> {
-        if let Some(ev) = self.backlog.pop_front() {
-            return Some(ev);
-        }
+    /// Try to retrieve the next already-buffered event (or ring-recovered event) without awaiting.
+    pub fn try_next(&mut self) -> Option<Result<WatchEvent, PekvError>> {
         loop {
+            if let Some(ev) = self.backlog.pop_front() {
+                return Some(Ok(ev));
+            }
+            if self.closed {
+                return None;
+            }
+            if self.lagged.load(Ordering::Acquire) {
+                if let Err(err) = self.recover_from_lag() {
+                    return Some(Err(err));
+                }
+                continue;
+            }
             match self.rx.try_recv() {
                 Ok(ev) => {
-                    if ev.revision <= self.last_seen_revision {
-                        continue;
+                    if let Some(accepted) = self.accept_live_event(ev) {
+                        return Some(Ok(accepted));
                     }
-                    self.last_seen_revision = ev.revision;
-                    if !self.pattern.matches(&ev.scope) {
-                        continue;
-                    }
-                    if self
-                        .acl
-                        .check_access(&self.caller, &ev.scope, ScopeAction::Watch)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    return Some(ev);
                 }
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(_) => return None,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    if self.lagged.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    return None;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    if self.lagged.load(Ordering::Acquire)
+                        && let Err(err) = self.recover_from_lag()
+                    {
+                        return Some(Err(err));
+                    }
+                    self.closed = true;
+                    return self.backlog.pop_front().map(Ok);
+                }
             }
         }
     }
@@ -304,14 +521,66 @@ mod tests {
 
         // Start from rev 3 -> replays 3 and 4, then receives live rev 5 without duplicates
         let mut sub = hub.watch(acl, bob, pat, Some(3)).unwrap();
-        let e3 = sub.next().await.unwrap();
-        let e4 = sub.next().await.unwrap();
+        let e3 = sub.next().await.unwrap().unwrap();
+        let e4 = sub.next().await.unwrap().unwrap();
         assert_eq!(e3.revision, 3);
         assert_eq!(e4.revision, 4);
 
         hub.emit(sample_event(5, "ns:alice:mem:s:k5", json!(5)));
-        let e5 = sub.next().await.unwrap();
+        let e5 = sub.next().await.unwrap().unwrap();
         assert_eq!(e5.revision, 5);
         assert_eq!(e5.value, Some(json!(5)));
+    }
+
+    #[tokio::test]
+    async fn test_watch_slow_consumer_lag_recovery_and_compaction_error() {
+        let acl = Arc::new(AclEngine::new(SecurityMode::Open));
+        let bob = CallerId::client("bob");
+        let pat = ScopePattern::parse("ns:alice:mem:stream:*").unwrap();
+
+        // Ring buffer holds 64 events while per-subscriber channel capacity is 16
+        let hub = WatchHub::new(64, 16);
+        let mut sub = hub
+            .watch(acl.clone(), bob.clone(), pat.clone(), None)
+            .unwrap();
+
+        // Emit 24 events before polling (exceeds mpsc capacity 16, fits inside ring capacity 64)
+        for rev in 1..=24u64 {
+            hub.emit(sample_event(
+                rev,
+                &format!("ns:alice:mem:stream:k{}", rev),
+                json!(rev),
+            ));
+        }
+
+        // Seamless recovery from RingBuffer delivers every revision 1..=24 without gaps
+        for expected in 1..=24u64 {
+            let ev = sub.next().await.unwrap().unwrap();
+            assert_eq!(ev.revision, expected);
+        }
+
+        // Next live event 25 still flows cleanly
+        hub.emit(sample_event(25, "ns:alice:mem:stream:k25", json!(25)));
+        assert_eq!(sub.next().await.unwrap().unwrap().revision, 25);
+
+        // Now overflow BOTH the mpsc channel (16) AND ring buffer (64) while sub stalls
+        for rev in 26..=100u64 {
+            hub.emit(sample_event(
+                rev,
+                &format!("ns:alice:mem:stream:k{}", rev),
+                json!(rev),
+            ));
+        }
+        let err = sub.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            err,
+            PekvError::RevisionCompacted { requested: 26, .. }
+        ));
+        assert!(sub.next().await.is_none());
+
+        // Dropping subscriber cleans router, dropping hub closes waiting subscriber
+        let mut sub2 = hub.watch(acl, bob, pat, None).unwrap();
+        drop(hub);
+        assert!(sub2.next().await.is_none());
     }
 }

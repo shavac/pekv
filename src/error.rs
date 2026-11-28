@@ -2,6 +2,7 @@ use thiserror::Error;
 
 /// Unified error type returned by `pekv` operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum PekvError {
     /// Concrete scope path failed syntax or traversal validation.
     #[error("invalid name scope '{raw}': {reason}")]
@@ -41,6 +42,26 @@ pub enum PekvError {
         expected: u64,
         /// Actual current `mod_revision` (`0` if absent).
         actual: u64,
+    },
+
+    /// Ephemeral lease write attempted on a persistent scope or persistent key.
+    #[error("lease conflict on '{scope}': {reason}")]
+    LeaseConflict {
+        /// Target scope that cannot be bound to an ephemeral lease.
+        scope: String,
+        /// Reason why lease binding was rejected.
+        reason: String,
+    },
+
+    /// Configured storage key count or payload byte limit was exceeded.
+    #[error("{resource} limit exceeded: limit {limit}, actual {actual}")]
+    LimitExceeded {
+        /// Name of the exceeded resource limit (`"value_bytes"` or `"keys"`).
+        resource: String,
+        /// Configured upper limit.
+        limit: usize,
+        /// Observed size or count that exceeded `limit`.
+        actual: usize,
     },
 
     /// Lease identifier does not exist or has already expired.
