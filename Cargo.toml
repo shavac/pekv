@@ -1,0 +1,23 @@
+[package]
+name = "pekv"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/shavac/pekv"
+description = "Protocol-agnostic hierarchical KV storage, ACL permission engine, lease lifecycle, and revision-based watch bus"
+
+[features]
+default = ["redb"]
+redb = ["dep:redb"]
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+log = "0.4.35"
+parking_lot = "0.12.5"
+redb = { version = "2.6.4", optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
+tokio-util = "0.7.20"
